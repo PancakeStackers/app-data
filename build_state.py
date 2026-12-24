@@ -2,7 +2,6 @@ import datetime
 import json
 import os
 import re
-import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -12,23 +11,50 @@ API_KEY = os.environ.get("OPEN_STATES_API_KEY", "").strip()
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(HERE, "states")
 OS_BASE = "https://v3.openstates.org"
-HEADERS = {"User-Agent": "Mozilla/5.0 (voting-app-prototype)",
-           "Accept": "application/json"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (voting-app-prototype)", "Accept": "application/json"}
 
-# The pilot covers one state. More can be added later.
-STATES = {"PA": "Pennsylvania"}
-DAYS_BACK = 270          # how far back to look for bills with recent activity
-MAX_BILL_PAGES = 80      # 20 bills per page
-KEEP_BILLS = 100         # newest bills with floor votes that go into the file
-STOP_AT = 160            # stop paging once this many are found (a buffer before trimming)
-PAUSE = 7                # seconds between requests (free tier allows about 10 a minute)
+STATES = dict(item.split(":") for item in (
+    "AL:Alabama,AK:Alaska,AZ:Arizona,AR:Arkansas,CA:California,CO:Colorado,CT:Connecticut,"
+    "DE:Delaware,FL:Florida,GA:Georgia,HI:Hawaii,ID:Idaho,IL:Illinois,IN:Indiana,IA:Iowa,"
+    "KS:Kansas,KY:Kentucky,LA:Louisiana,ME:Maine,MD:Maryland,MA:Massachusetts,MI:Michigan,"
+    "MN:Minnesota,MS:Mississippi,MO:Missouri,MT:Montana,NE:Nebraska,NV:Nevada,NH:New Hampshire,"
+    "NJ:New Jersey,NM:New Mexico,NY:New York,NC:North Carolina,ND:North Dakota,OH:Ohio,"
+    "OK:Oklahoma,OR:Oregon,PA:Pennsylvania,RI:Rhode Island,SC:South Carolina,SD:South Dakota,"
+    "TN:Tennessee,TX:Texas,UT:Utah,VT:Vermont,VA:Virginia,WA:Washington,WV:West Virginia,"
+    "WI:Wisconsin,WY:Wyoming").split(","))
+FIRST = ["PA"]               # states to do before the others
 
+BUDGET = 440                 # requests per run (free tier: about 500 a day)
+PAUSE = 7                    # seconds between requests (about 10 a minute)
+DAYS_BACK = 270
+FULL_PAGES = 40              # most pages (20 bills each) for a first fill
+UPDATE_PAGES = 10            # most pages for a daily update
+KEEP_BILLS = 100
+STOP_AT = 160
+RECHECK_DAYS = 7             # how often to re-read the list of legislators
+MIN_BILLS = 10
+MIN_MATCH = 90               # percent of legislator votes we must be able to match
 OPTION_CODES = {"yes": "Y", "no": "N"}
+
+used = 0
+
+
+class OutOfRequests(Exception):
+    pass
+
+
+class StateFailed(Exception):
+    pass
 
 
 def get_json(path, params):
+    global used
     url = OS_BASE + path + "?" + urllib.parse.urlencode(params)
-    for attempt in range(1, 4):
+    limited = 0
+    for attempt in range(1, 7):
+        if used >= BUDGET:
+            raise OutOfRequests()
+        used += 1
         try:
             request = urllib.request.Request(url, headers=dict(HEADERS, **{"X-API-KEY": API_KEY}))
             with urllib.request.urlopen(request, timeout=120) as response:
@@ -38,15 +64,19 @@ def get_json(path, params):
         except urllib.error.HTTPError as error:
             print("Server said:", error.code, error.reason, "for", path)
             if error.code == 429:
-                print("Rate limit reached. Waiting 60 seconds...")
-                time.sleep(60)
+                limited += 1
+                if limited >= 3:
+                    raise OutOfRequests()
+                time.sleep(65)
                 continue
-            if error.code in (400, 401, 403, 404, 422):
-                return None
+            if error.code in (401, 403):
+                raise SystemExit("Open States rejected the key.")
+            if error.code in (400, 404, 422):
+                break
         except Exception as error:
-            print("Attempt", attempt, "failed:", str(error).replace(API_KEY, "[KEY HIDDEN]"))
-        time.sleep(5)
-    return None
+            print("Attempt", attempt, "failed:", str(error).replace(API_KEY or " ", "[KEY HIDDEN]"))
+        time.sleep(PAUSE)
+    raise StateFailed("a request to Open States failed")
 
 
 def words_of(text):
@@ -54,31 +84,31 @@ def words_of(text):
 
 
 def same_person(voter_name, leg):
-    """Whole-word family name must match; first initials must agree when a first name is given."""
     words = words_of(voter_name)
     if not words or not leg["family"] or leg["family"] not in words:
         return False
-    others = [w for w in words if w != leg["family"]]
-    initials = {w[0] for w in others}
-    if initials and leg["given"] and leg["given"][0] not in initials:
-        return False
-    return True
+    initials = {w[0] for w in words if w != leg["family"]}
+    return not (initials and leg["given"] and leg["given"][0] not in initials)
 
 
 def assign_casts(legs, records):
     """One character per legislator: Y, N, V (did not vote) or - (could not tell)."""
+    by_word = {}
+    for j, record in enumerate(records):
+        for word in set(words_of(record.get("voter_name"))):
+            by_word.setdefault(word, []).append(j)
     owners = {}
-    mine = {}
+    mine = []
     for i, leg in enumerate(legs):
-        for j, record in enumerate(records):
-            if same_person(record.get("voter_name"), leg):
-                mine.setdefault(i, []).append(j)
-                owners.setdefault(j, []).append(i)
+        hits = [j for j in by_word.get(leg["family"], [])
+                if same_person(records[j].get("voter_name"), leg)]
+        mine.append(hits)
+        for j in hits:
+            owners.setdefault(j, []).append(i)
     chars = []
-    for i in range(len(legs)):
-        js = mine.get(i, [])
-        if len(js) == 1 and len(owners[js[0]]) == 1:
-            option = (records[js[0]].get("option") or "").lower()
+    for hits in mine:
+        if len(hits) == 1 and len(owners[hits[0]]) == 1:
+            option = (records[hits[0]].get("option") or "").lower()
             chars.append(OPTION_CODES.get(option, "V"))
         else:
             chars.append("-")
@@ -90,11 +120,8 @@ def fetch_legislators(state_name):
     page = 1
     while True:
         data = get_json("/people", {"jurisdiction": state_name, "per_page": 50, "page": page})
-        if data is None:
-            return None
         people.extend(data.get("results") or [])
-        max_page = (data.get("pagination") or {}).get("max_page") or 1
-        if page >= max_page or page >= 20:
+        if page >= ((data.get("pagination") or {}).get("max_page") or 1) or page >= 20:
             break
         page += 1
     out = {"upper": [], "lower": []}
@@ -113,113 +140,176 @@ def fetch_legislators(state_name):
             "family": family[0] if family else "", "given": given[0] if given else "",
         })
     for chamber in out:
-        out[chamber].sort(key=lambda x: (x["district"], x["name"]))
+        out[chamber].sort(key=lambda x: (x["district"], x["name"], x["id"] or ""))
     return out
 
 
-def is_bill(b):
+def same_roster(a, b):
+    return all([x["id"] for x in a.get(c, [])] == [x["id"] for x in b.get(c, [])]
+               for c in ("upper", "lower"))
+
+
+def bill_record(b, legs):
     kinds = b.get("classification") or []
-    if kinds:
-        return "bill" in kinds
-    return bool(re.match(r"^(HB|SB)\b", (b.get("identifier") or "").upper()))
+    is_bill = "bill" in kinds if kinds else bool(
+        re.match(r"^(HB|SB|AB|HF|SF|LD)\b", (b.get("identifier") or "").upper()))
+    if not is_bill:
+        return None
+    chambers = {}
+    for v in b.get("votes") or []:
+        org = (v.get("organization") or {}).get("classification")
+        if org not in legs or "passage" not in (v.get("motion_classification") or []):
+            continue
+        old = chambers.get(org)
+        if old and old["date"] >= (v.get("start_date") or ""):
+            continue
+        counts = {c.get("option"): c.get("value") or 0 for c in v.get("counts") or []}
+        chambers[org] = {
+            "date": v.get("start_date") or "", "result": v.get("result") or "",
+            "yes": counts.get("yes", 0), "no": counts.get("no", 0),
+            "other": sum(n for opt, n in counts.items() if opt not in ("yes", "no")),
+            "c": assign_casts(legs[org], v.get("votes") or []),
+        }
+    if not chambers:
+        return None
+    return {"id": (b.get("session") or "") + "-" + (b.get("identifier") or ""),
+            "bill": b.get("identifier"), "title": b.get("title") or "",
+            "session": b.get("session"), "url": b.get("openstates_url") or "",
+            "votes": chambers}
 
 
 def latest_vote_date(bill):
     return max([v.get("date") or "" for v in bill["votes"].values()] or [""])
 
 
-def trim(bills):
-    """Keep only the newest bills, judged by their latest floor vote."""
-    ordered = sorted(bills, key=latest_vote_date, reverse=True)
-    return ordered[:KEEP_BILLS]
-
-
-def fetch_bills(state_name, legs):
-    since = (datetime.date.today() - datetime.timedelta(days=DAYS_BACK)).isoformat()
-    kept = []
-    for page in range(1, MAX_BILL_PAGES + 1):
+def fetch_bills(state_name, legs, since, max_pages, known):
+    """Adds new or changed bills into `known` (a dict by id)."""
+    for page in range(1, max_pages + 1):
         data = get_json("/bills", [("jurisdiction", state_name), ("include", "votes"),
                                    ("action_since", since), ("sort", "latest_action_desc"),
                                    ("per_page", 20), ("page", page)])
-        if data is None:
-            return None
         results = data.get("results") or []
         for b in results:
-            if not is_bill(b):
-                continue
-            chambers = {}
-            for v in b.get("votes") or []:
-                org = (v.get("organization") or {}).get("classification")
-                if org not in legs or "passage" not in (v.get("motion_classification") or []):
-                    continue
-                old = chambers.get(org)
-                if old and (old["date"] or "") >= (v.get("start_date") or ""):
-                    continue
-                counts = {c.get("option"): c.get("value") for c in v.get("counts") or []}
-                chambers[org] = {
-                    "date": v.get("start_date") or "",
-                    "result": v.get("result") or "",
-                    "yes": counts.get("yes", 0),
-                    "no": counts.get("no", 0),
-                    "other": sum(val or 0 for opt, val in counts.items() if opt not in ("yes", "no")),
-                    "c": assign_casts(legs[org], v.get("votes") or []),
-                }
-            if chambers:
-                kept.append({
-                    "id": (b.get("session") or "") + "-" + (b.get("identifier") or ""),
-                    "bill": b.get("identifier"),
-                    "title": b.get("title") or "",
-                    "session": b.get("session"),
-                    "url": b.get("openstates_url") or "",
-                    "votes": chambers,
-                })
-        print("  page", page, "| bills so far with floor votes:", len(kept))
-        if len(results) < 20 or len(kept) >= STOP_AT:
+            record = bill_record(b, legs)
+            if record:
+                known[record["id"]] = record
+        if len(results) < 20 or (max_pages == FULL_PAGES and len(known) >= STOP_AT):
             break
-    return trim(kept)
+
+
+def check_quality(legs, bills):
+    """Returns (ok, reason, match percent)."""
+    if len(legs["upper"]) < 15 or len(legs["lower"]) < 38:
+        return False, "not enough legislators (or a one-chamber legislature)", 0
+    everyone = legs["upper"] + legs["lower"]
+    simple = sum(1 for l in everyone if re.match(r"^\d+[A-Za-z]?$", l["district"]))
+    if simple < 0.95 * len(everyone):
+        return False, "district names need special matching", 0
+    if len(bills) < MIN_BILLS:
+        return False, "too few passage votes", 0
+    total = matched = 0
+    for b in bills:
+        for v in b["votes"].values():
+            total += len(v["c"])
+            matched += len(v["c"]) - v["c"].count("-")
+    rate = round(100 * matched / total) if total else 0
+    if rate < MIN_MATCH:
+        return False, "vote names match too poorly", rate
+    return True, "", rate
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def write_json(path, data):
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.replace(path + ".tmp", path)
+
+
+def build_state(abbr, today):
+    """Returns the status entry for the index; writes the state file if it passes."""
+    name = STATES[abbr]
+    path = os.path.join(OUT_DIR, abbr + ".json")
+    prev = read_json(path)
+    stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+    usable = bool(prev and prev.get("legislators_checked"))
+    if usable and (today - datetime.date.fromisoformat(prev["legislators_checked"])).days < RECHECK_DAYS:
+        legs, checked = prev["legislators"], prev["legislators_checked"]
+    else:
+        legs, checked = fetch_legislators(name), today.isoformat()
+    oldest = (today - datetime.timedelta(days=DAYS_BACK)).isoformat()
+    if usable and same_roster(prev["legislators"], legs):
+        known = {b["id"]: b for b in prev["bills"]}
+        since = datetime.date.fromisoformat(prev["generated"][:10]) - datetime.timedelta(days=3)
+        fetch_bills(name, legs, max(since.isoformat(), oldest), UPDATE_PAGES, known)
+    else:
+        known = {}
+        fetch_bills(name, legs, oldest, FULL_PAGES, known)
+    bills = sorted(known.values(), key=latest_vote_date, reverse=True)[:KEEP_BILLS]
+    ok, reason, rate = check_quality(legs, bills)
+    entry = {"status": "ok" if ok else "unavailable", "reason": reason,
+             "bills": len(bills), "match": rate, "generated": stamp}
+    if ok:
+        write_json(path, {"generated": stamp, "state": abbr, "name": name,
+                          "legislators_checked": checked, "legislators": legs, "bills": bills})
+    return entry
+
+
+def order(index):
+    """States never tried come first, then the ones updated longest ago."""
+    def key(abbr):
+        entry = index.get(abbr)
+        first = FIRST.index(abbr) if abbr in FIRST else len(FIRST)
+        return (1 if entry else 0, entry["generated"] if entry else "", first, abbr)
+    return sorted(STATES, key=key)
 
 
 def main():
     if not API_KEY:
-        print("OPEN_STATES_API_KEY is missing.")
-        raise SystemExit(1)
-    tmp = OUT_DIR + ".tmp"
-    if os.path.exists(tmp):
-        shutil.rmtree(tmp)
-    os.makedirs(tmp)
-    stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime())
-    written = 0
-    for abbr, state_name in STATES.items():
-        print("State:", state_name)
-        legs = fetch_legislators(state_name)
-        if not legs or len(legs["upper"]) < 10 or len(legs["lower"]) < 40:
-            print("Could not load the legislators. Keeping the old files.")
-            raise SystemExit(1)
-        print("  legislators - senate:", len(legs["upper"]), "| house:", len(legs["lower"]))
-        bills = fetch_bills(state_name, legs)
-        if bills is None:
-            print("A request failed. Keeping the old files.")
-            raise SystemExit(1)
-        matched = total = 0
-        for b in bills:
-            for chamber, v in b["votes"].items():
-                total += len(v["c"])
-                matched += len(v["c"]) - v["c"].count("-")
-        rate = round(100 * matched / total) if total else 0
-        print("  bills kept:", len(bills), "| legislator votes matched:", rate, "percent")
-        public = {chamber: [{"id": l["id"], "name": l["name"], "party": l["party"],
-                             "district": l["district"], "family": l["family"]} for l in people]
-                  for chamber, people in legs.items()}
-        payload = {"generated": stamp, "state": abbr, "name": state_name,
-                   "legislators": public, "bills": bills}
-        with open(os.path.join(tmp, abbr + ".json"), "w") as f:
-            json.dump(payload, f, separators=(",", ":"))
-        written += 1
-    if os.path.exists(OUT_DIR):
-        shutil.rmtree(OUT_DIR)
-    os.rename(tmp, OUT_DIR)
+        raise SystemExit("OPEN_STATES_API_KEY is missing.")
+    os.makedirs(OUT_DIR, exist_ok=True)
+    index_path = os.path.join(OUT_DIR, "index.json")
+    index = (read_json(index_path) or {}).get("states", {})
+    today = datetime.datetime.utcnow().date()
+    queue = order(index)
+    if os.path.exists(os.path.join(OUT_DIR, "PA.json")) and "PA" not in index:
+        queue.remove("PA")
+        queue.insert(0, "PA")
+    done = 0
+    for abbr in queue:
+        entry = index.get(abbr)
+        if entry and entry["generated"][:10] == today.isoformat():
+            continue
+        # A state that failed the checks is only retried once a week
+        if entry and entry["status"] == "unavailable" and \
+                (today - datetime.date.fromisoformat(entry["generated"][:10])).days < 7:
+            continue
+        before = used
+        print("State:", STATES[abbr])
+        try:
+            index[abbr] = build_state(abbr, today)
+        except OutOfRequests:
+            print("  Request budget reached. The rest will continue on the next run.")
+            break
+        except Exception as error:
+            print("  Skipped this state:", error)
+            continue
+        done += 1
+        e = index[abbr]
+        print("  %s | bills %d | match %d%% | requests %d %s"
+              % (e["status"], e["bills"], e["match"], used - before, e["reason"]))
+        write_json(index_path, {"generated": e["generated"], "states": index})
+    ready = sorted(a for a, e in index.items() if e["status"] == "ok")
     print()
-    print("Done. State files written:", written)
+    print("Done. States processed this run:", done, "| requests used:", used)
+    print("States available:", len(ready), ready)
+    print("Unavailable:", sorted((a, e["reason"]) for a, e in index.items() if e["status"] != "ok"))
 
 
 if __name__ == "__main__":
