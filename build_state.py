@@ -24,7 +24,8 @@ STATES = dict(item.split(":") for item in (
     "WI:Wisconsin,WY:Wyoming").split(","))
 FIRST = ["PA"]               # states to do before the others
 
-BUDGET = 440                 # requests per run (free tier: about 500 a day)
+BUDGET = 230                 # requests per run (the free tier stopped us at about 250)
+RULES = 2                    # raise this to make every state get checked again
 PAUSE = 7                    # seconds between requests (about 10 a minute)
 DAYS_BACK = 270
 FULL_PAGES = 40              # most pages (20 bills each) for a first fill
@@ -37,6 +38,12 @@ MIN_MATCH = 90               # percent of legislator votes we must be able to ma
 OPTION_CODES = {"yes": "Y", "no": "N"}
 
 used = 0
+stats = {}
+
+
+def reset_stats():
+    stats.update(records=0, matched=0, ambiguous=0, unknown=0, linked=0,
+                 unknown_names=set(), ambiguous_names=set())
 
 
 class OutOfRequests(Exception):
@@ -93,26 +100,60 @@ def same_person(voter_name, leg):
 
 def assign_casts(legs, records):
     """One character per legislator: Y, N, V (did not vote) or - (could not tell)."""
+    linked = {}              # record number -> legislator id, when Open States provides it
+    for j, record in enumerate(records):
+        voter = record.get("voter")
+        if isinstance(voter, dict) and voter.get("id"):
+            linked[j] = voter["id"]
     by_word = {}
     for j, record in enumerate(records):
-        for word in set(words_of(record.get("voter_name"))):
-            by_word.setdefault(word, []).append(j)
+        if j not in linked:
+            for word in set(words_of(record.get("voter_name"))):
+                by_word.setdefault(word, []).append(j)
+    by_id = {}
+    for j, person in linked.items():
+        by_id.setdefault(person, []).append(j)
     owners = {}
     mine = []
     for i, leg in enumerate(legs):
-        hits = [j for j in by_word.get(leg["family"], [])
-                if same_person(records[j].get("voter_name"), leg)]
+        hits = by_id.get(leg["id"]) or [
+            j for j in by_word.get(leg["family"], [])
+            if same_person(records[j].get("voter_name"), leg)]
         mine.append(hits)
         for j in hits:
             owners.setdefault(j, []).append(i)
     chars = []
+    good = set()
     for hits in mine:
         if len(hits) == 1 and len(owners[hits[0]]) == 1:
+            good.add(hits[0])
             option = (records[hits[0]].get("option") or "").lower()
             chars.append(OPTION_CODES.get(option, "V"))
         else:
             chars.append("-")
+    # keep count of why records did or did not match, for the log
+    stats["records"] += len(records)
+    stats["linked"] += len(linked)
+    stats["matched"] += len(good)
+    for j, record in enumerate(records):
+        if j in good:
+            continue
+        kind = "ambiguous" if j in owners else "unknown"
+        stats[kind] += 1
+        if len(stats[kind + "_names"]) < 8:
+            stats[kind + "_names"].add(record.get("voter_name"))
     return "".join(chars)
+
+
+def print_stats():
+    if not stats.get("records"):
+        return
+    print("  vote records read: %d | matched: %d | could be two people: %d | "
+          "no current legislator: %d | with an ID link: %d"
+          % (stats["records"], stats["matched"], stats["ambiguous"],
+             stats["unknown"], stats["linked"]))
+    print("  examples with no current legislator:", sorted(str(n) for n in stats["unknown_names"]))
+    print("  examples that could be two people:", sorted(str(n) for n in stats["ambiguous_names"]))
 
 
 def fetch_legislators(state_name):
@@ -202,7 +243,7 @@ def check_quality(legs, bills):
     if len(legs["upper"]) < 15 or len(legs["lower"]) < 38:
         return False, "not enough legislators (or a one-chamber legislature)", 0
     everyone = legs["upper"] + legs["lower"]
-    simple = sum(1 for l in everyone if re.match(r"^\d+[A-Za-z]?$", l["district"]))
+    simple = sum(1 for l in everyone if re.match(r"^(\d+[A-Za-z]?|[A-Za-z])$", l["district"]))
     if simple < 0.95 * len(everyone):
         return False, "district names need special matching", 0
     if len(bills) < MIN_BILLS:
@@ -253,7 +294,7 @@ def build_state(abbr, today):
         fetch_bills(name, legs, oldest, FULL_PAGES, known)
     bills = sorted(known.values(), key=latest_vote_date, reverse=True)[:KEEP_BILLS]
     ok, reason, rate = check_quality(legs, bills)
-    entry = {"status": "ok" if ok else "unavailable", "reason": reason,
+    entry = {"status": "ok" if ok else "unavailable", "reason": reason, "rules": RULES,
              "bills": len(bills), "match": rate, "generated": stamp}
     if ok:
         write_json(path, {"generated": stamp, "state": abbr, "name": name,
@@ -276,14 +317,16 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     index_path = os.path.join(OUT_DIR, "index.json")
     index = (read_json(index_path) or {}).get("states", {})
-    today = datetime.datetime.utcnow().date()
+    today = datetime.datetime.now(datetime.timezone.utc).date()
     queue = order(index)
-    if os.path.exists(os.path.join(OUT_DIR, "PA.json")) and "PA" not in index:
+    if os.path.exists(os.path.join(OUT_DIR, "PA.json")) and index.get("PA", {}).get("rules") != RULES:
         queue.remove("PA")
         queue.insert(0, "PA")
     done = 0
     for abbr in queue:
         entry = index.get(abbr)
+        if entry and entry.get("rules") != RULES:
+            entry = None
         if entry and entry["generated"][:10] == today.isoformat():
             continue
         # A state that failed the checks is only retried once a week
@@ -292,6 +335,7 @@ def main():
             continue
         before = used
         print("State:", STATES[abbr])
+        reset_stats()
         try:
             index[abbr] = build_state(abbr, today)
         except OutOfRequests:
@@ -302,6 +346,7 @@ def main():
             continue
         done += 1
         e = index[abbr]
+        print_stats()
         print("  %s | bills %d | match %d%% | requests %d %s"
               % (e["status"], e["bills"], e["match"], used - before, e["reason"]))
         write_json(index_path, {"generated": e["generated"], "states": index})
