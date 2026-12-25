@@ -25,7 +25,7 @@ STATES = dict(item.split(":") for item in (
 FIRST = ["PA"]               # states to do before the others
 
 BUDGET = 230                 # requests per run (the free tier stopped us at about 250)
-RULES = 2                    # raise this to make every state get checked again
+RULES = 3                    # raise this to make failed states get checked again
 PAUSE = 7                    # seconds between requests (about 10 a minute)
 DAYS_BACK = 270
 FULL_PAGES = 40              # most pages (20 bills each) for a first fill
@@ -34,7 +34,8 @@ KEEP_BILLS = 100
 STOP_AT = 160
 RECHECK_DAYS = 7             # how often to re-read the list of legislators
 MIN_BILLS = 10
-MIN_MATCH = 90               # percent of legislator votes we must be able to match
+MIN_RESOLVED = 95            # percent of vote records whose voter we can identify
+MIN_SEEN = 50                # percent of current legislators who appear in at least one vote
 OPTION_CODES = {"yes": "Y", "no": "N"}
 
 used = 0
@@ -42,8 +43,8 @@ stats = {}
 
 
 def reset_stats():
-    stats.update(records=0, matched=0, ambiguous=0, unknown=0, linked=0,
-                 unknown_names=set(), ambiguous_names=set())
+    stats.update(records=0, matched=0, departed=0, unresolved=0, linked=0,
+                 departed_names=set(), unresolved_names=set(), motions=set())
 
 
 class OutOfRequests(Exception):
@@ -105,11 +106,15 @@ def assign_casts(legs, records):
         voter = record.get("voter")
         if isinstance(voter, dict) and voter.get("id"):
             linked[j] = voter["id"]
+    # When Open States links most records to a person, trust only those links.
+    # A bare last name could belong to someone who has since left office.
+    by_names = len(linked) < 0.5 * len(records)
     by_word = {}
-    for j, record in enumerate(records):
-        if j not in linked:
-            for word in set(words_of(record.get("voter_name"))):
-                by_word.setdefault(word, []).append(j)
+    if by_names:
+        for j, record in enumerate(records):
+            if j not in linked:
+                for word in set(words_of(record.get("voter_name"))):
+                    by_word.setdefault(word, []).append(j)
     by_id = {}
     for j, person in linked.items():
         by_id.setdefault(person, []).append(j)
@@ -138,22 +143,25 @@ def assign_casts(legs, records):
     for j, record in enumerate(records):
         if j in good:
             continue
-        kind = "ambiguous" if j in owners else "unknown"
+        # linked to a known person who is not a current legislator: they have left office
+        kind = "departed" if (j in linked and j not in owners) else "unresolved"
         stats[kind] += 1
         if len(stats[kind + "_names"]) < 8:
             stats[kind + "_names"].add(record.get("voter_name"))
     return "".join(chars)
 
 
-def print_stats():
+def resolved_percent():
     if not stats.get("records"):
-        return
-    print("  vote records read: %d | matched: %d | could be two people: %d | "
-          "no current legislator: %d | with an ID link: %d"
-          % (stats["records"], stats["matched"], stats["ambiguous"],
-             stats["unknown"], stats["linked"]))
-    print("  examples with no current legislator:", sorted(str(n) for n in stats["unknown_names"]))
-    print("  examples that could be two people:", sorted(str(n) for n in stats["ambiguous_names"]))
+        return None
+    return round(100 * (stats["matched"] + stats["departed"]) / stats["records"], 1)
+
+
+def print_stats():
+    if stats.get("records"):
+        print("  vote records read: %d | matched: %d | left office: %d | unresolved: %d"
+              % (stats["records"], stats["matched"], stats["departed"], stats["unresolved"]))
+        print("  examples unresolved:", sorted(str(n) for n in stats["unresolved_names"]))
 
 
 def fetch_legislators(state_name):
@@ -199,6 +207,8 @@ def bill_record(b, legs):
     chambers = {}
     for v in b.get("votes") or []:
         org = (v.get("organization") or {}).get("classification")
+        if len(stats.get("motions", ())) < 12:
+            stats["motions"].add("%s | %s | %s" % (org, v.get("motion_classification"), (v.get("motion_text") or "")[:50]))
         if org not in legs or "passage" not in (v.get("motion_classification") or []):
             continue
         old = chambers.get(org)
@@ -238,8 +248,8 @@ def fetch_bills(state_name, legs, since, max_pages, known):
             break
 
 
-def check_quality(legs, bills):
-    """Returns (ok, reason, match percent)."""
+def check_quality(legs, bills, resolved, passed_before):
+    """Returns (ok, reason, percent of current legislators seen voting)."""
     if len(legs["upper"]) < 15 or len(legs["lower"]) < 38:
         return False, "not enough legislators (or a one-chamber legislature)", 0
     everyone = legs["upper"] + legs["lower"]
@@ -248,15 +258,21 @@ def check_quality(legs, bills):
         return False, "district names need special matching", 0
     if len(bills) < MIN_BILLS:
         return False, "too few passage votes", 0
-    total = matched = 0
-    for b in bills:
-        for v in b["votes"].values():
-            total += len(v["c"])
-            matched += len(v["c"]) - v["c"].count("-")
-    rate = round(100 * matched / total) if total else 0
-    if rate < MIN_MATCH:
-        return False, "vote names match too poorly", rate
-    return True, "", rate
+    total = seen = 0
+    for chamber in ("upper", "lower"):
+        votes = [b["votes"][chamber]["c"] for b in bills if chamber in b["votes"]]
+        if not votes:
+            continue
+        total += len(legs[chamber])
+        seen += sum(1 for i in range(len(legs[chamber])) if any(c[i] != "-" for c in votes))
+    percent = round(100 * seen / total) if total else 0
+    # a small daily update is too little to judge a state that already passed
+    if not (passed_before and stats.get("records", 0) < 2000):
+        if resolved is not None and resolved < MIN_RESOLVED:
+            return False, "too many voters cannot be identified", percent
+    if percent < MIN_SEEN:
+        return False, "too few current legislators have voting records", percent
+    return True, "", percent
 
 
 def read_json(path):
@@ -293,7 +309,7 @@ def build_state(abbr, today):
         known = {}
         fetch_bills(name, legs, oldest, FULL_PAGES, known)
     bills = sorted(known.values(), key=latest_vote_date, reverse=True)[:KEEP_BILLS]
-    ok, reason, rate = check_quality(legs, bills)
+    ok, reason, rate = check_quality(legs, bills, resolved_percent(), usable)
     entry = {"status": "ok" if ok else "unavailable", "reason": reason, "rules": RULES,
              "bills": len(bills), "match": rate, "generated": stamp}
     if ok:
@@ -319,13 +335,14 @@ def main():
     index = (read_json(index_path) or {}).get("states", {})
     today = datetime.datetime.now(datetime.timezone.utc).date()
     queue = order(index)
+    queue.sort(key=lambda a: 0 if a in index and index[a]["status"] != "ok" and index[a].get("rules") != RULES else 1)
     if os.path.exists(os.path.join(OUT_DIR, "PA.json")) and index.get("PA", {}).get("rules") != RULES:
         queue.remove("PA")
         queue.insert(0, "PA")
     done = 0
     for abbr in queue:
         entry = index.get(abbr)
-        if entry and entry.get("rules") != RULES:
+        if entry and entry["status"] != "ok" and entry.get("rules") != RULES:
             entry = None
         if entry and entry["generated"][:10] == today.isoformat():
             continue
@@ -347,7 +364,11 @@ def main():
         done += 1
         e = index[abbr]
         print_stats()
-        print("  %s | bills %d | match %d%% | requests %d %s"
+        if e["bills"] < MIN_BILLS:
+            print("  how votes are labelled here:")
+            for line in sorted(stats["motions"]):
+                print("   ", line)
+        print("  %s | bills %d | current legislators seen %d%% | requests %d %s"
               % (e["status"], e["bills"], e["match"], used - before, e["reason"]))
         write_json(index_path, {"generated": e["generated"], "states": index})
     ready = sorted(a for a, e in index.items() if e["status"] == "ok")
