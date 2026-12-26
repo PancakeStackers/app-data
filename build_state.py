@@ -25,9 +25,9 @@ STATES = dict(item.split(":") for item in (
 FIRST = ["PA"]               # states to do before the others
 
 BUDGET = 230                 # requests per run (the free tier stopped us at about 250)
-RULES = 3                    # raise this to make failed states get checked again
+RULES = 4                    # raise this to make failed states get checked again
 PAUSE = 7                    # seconds between requests (about 10 a minute)
-DAYS_BACK = 270
+DAYS_BACK = 730              # covers both years of a two-year legislature
 FULL_PAGES = 40              # most pages (20 bills each) for a first fill
 UPDATE_PAGES = 10            # most pages for a daily update
 KEEP_BILLS = 100
@@ -37,6 +37,9 @@ MIN_BILLS = 10
 MIN_RESOLVED = 95            # percent of vote records whose voter we can identify
 MIN_SEEN = 50                # percent of current legislators who appear in at least one vote
 OPTION_CODES = {"yes": "Y", "no": "N"}
+
+# States that don't mark final votes as "passage": recognise them by their wording instead
+PASSAGE_WORDING = {"Alabama": r"third time and pass|third reading"}
 
 used = 0
 stats = {}
@@ -110,11 +113,11 @@ def assign_casts(legs, records):
     # A bare last name could belong to someone who has since left office.
     by_names = len(linked) < 0.5 * len(records)
     by_word = {}
-    if by_names:
-        for j, record in enumerate(records):
-            if j not in linked:
-                for word in set(words_of(record.get("voter_name"))):
-                    by_word.setdefault(word, []).append(j)
+    for j, record in enumerate(records):
+        words = words_of(record.get("voter_name"))
+        if j not in linked and (by_names or len(words) > 1):
+            for word in set(words):
+                by_word.setdefault(word, []).append(j)
     by_id = {}
     for j, person in linked.items():
         by_id.setdefault(person, []).append(j)
@@ -198,7 +201,14 @@ def same_roster(a, b):
                for c in ("upper", "lower"))
 
 
-def bill_record(b, legs):
+def is_passage(vote, state_name):
+    if "passage" in (vote.get("motion_classification") or []):
+        return True
+    wording = PASSAGE_WORDING.get(state_name)
+    return bool(wording and re.search(wording, vote.get("motion_text") or "", re.I))
+
+
+def bill_record(b, legs, state_name=""):
     kinds = b.get("classification") or []
     is_bill = "bill" in kinds if kinds else bool(
         re.match(r"^(HB|SB|AB|HF|SF|LD)\b", (b.get("identifier") or "").upper()))
@@ -209,7 +219,7 @@ def bill_record(b, legs):
         org = (v.get("organization") or {}).get("classification")
         if len(stats.get("motions", ())) < 12:
             stats["motions"].add("%s | %s | %s" % (org, v.get("motion_classification"), (v.get("motion_text") or "")[:50]))
-        if org not in legs or "passage" not in (v.get("motion_classification") or []):
+        if org not in legs or not is_passage(v, state_name):
             continue
         old = chambers.get(org)
         if old and old["date"] >= (v.get("start_date") or ""):
@@ -241,7 +251,7 @@ def fetch_bills(state_name, legs, since, max_pages, known):
                                    ("per_page", 20), ("page", page)])
         results = data.get("results") or []
         for b in results:
-            record = bill_record(b, legs)
+            record = bill_record(b, legs, state_name)
             if record:
                 known[record["id"]] = record
         if len(results) < 20 or (max_pages == FULL_PAGES and len(known) >= STOP_AT):
