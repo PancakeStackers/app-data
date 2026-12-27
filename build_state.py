@@ -25,7 +25,7 @@ STATES = dict(item.split(":") for item in (
 FIRST = ["PA"]               # states to do before the others
 
 BUDGET = 230                 # requests per run (the free tier stopped us at about 250)
-RULES = 4                    # raise this to make failed states get checked again
+RULES = 5                    # raise this to make failed states get checked again
 PAUSE = 7                    # seconds between requests (about 10 a minute)
 DAYS_BACK = 730              # covers both years of a two-year legislature
 FULL_PAGES = 40              # most pages (20 bills each) for a first fill
@@ -39,7 +39,8 @@ MIN_SEEN = 50                # percent of current legislators who appear in at l
 OPTION_CODES = {"yes": "Y", "no": "N"}
 
 # States that don't mark final votes as "passage": recognise them by their wording instead
-PASSAGE_WORDING = {"Alabama": r"third time and pass|third reading"}
+PASSAGE_WORDING = {"Alabama": r"third time and pass|third reading",
+                   "Illinois": r"^third reading"}
 
 used = 0
 stats = {}
