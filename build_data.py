@@ -226,6 +226,7 @@ def collect_senate(congress, session):
 # ---------- House members (current) ----------
 print("Collecting current House members...")
 house_members = []
+senators = []
 offset = 0
 while True:
     data = call("member", {"currentMember": "true", "limit": 250, "offset": offset})
@@ -233,7 +234,16 @@ while True:
         break
     page = data.get("members", [])
     for m in page:
-        if m.get("district") is not None:
+        terms = (m.get("terms") or {}).get("item") or []
+        latest = max(terms, key=lambda t: t.get("startYear") or 0) if terms else {}
+        if latest.get("chamber") == "Senate":
+            senators.append({
+                "id": m.get("bioguideId"),
+                "name": m.get("name"),
+                "party": m.get("partyName"),
+                "state": m.get("state"),
+            })
+        elif m.get("district") is not None:
             house_members.append({
                 "id": m.get("bioguideId"),
                 "name": m.get("name"),
@@ -244,7 +254,7 @@ while True:
     if len(page) < 250:
         break
     offset += 250
-print("  House members found:", len(house_members))
+print("  House members found:", len(house_members), "| Senators:", len(senators))
 
 # ---------- votes, newest session first ----------
 sessions = sessions_list()
@@ -256,7 +266,7 @@ for congress, session in sessions:
     votes.extend(collect_senate(congress, session))
 
 # ---------- safety check and save ----------
-if len(house_members) < 400 or len(votes) < 10:
+if len(house_members) < 400 or len(senators) < 90 or len(votes) < 10:
     print("Something looks wrong (too little data). Keeping the old data.json.")
     raise SystemExit(1)
 
@@ -264,6 +274,7 @@ output = {
     "generated": time.strftime("%Y-%m-%d %H:%M", time.gmtime()),
     "sessions": sessions,
     "house_members": house_members,
+    "senators": senators,
     "votes": votes,
 }
 with open(OUT_FILE, "w") as f:
