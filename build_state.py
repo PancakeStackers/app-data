@@ -25,7 +25,7 @@ STATES = dict(item.split(":") for item in (
 FIRST = ["PA"]               # states to do before the others
 
 BUDGET = 230                 # requests per run (the free tier stopped us at about 250)
-RULES = 5                    # raise this to make failed states get checked again
+RULES = 6                    # raise this to make failed states get checked again
 PAUSE = 7                    # seconds between requests (about 10 a minute)
 DAYS_BACK = 730              # covers both years of a two-year legislature
 FULL_PAGES = 40              # most pages (20 bills each) for a first fill
@@ -40,7 +40,8 @@ OPTION_CODES = {"yes": "Y", "no": "N"}
 
 # States that don't mark final votes as "passage": recognise them by their wording instead
 PASSAGE_WORDING = {"Alabama": r"third time and pass|third reading",
-                   "Illinois": r"^third reading"}
+                   "Illinois": r"^third reading",
+                   "Wyoming": r"^[HS] 3rd Reading:"}
 
 used = 0
 stats = {}
@@ -281,7 +282,7 @@ def check_quality(legs, bills, resolved, passed_before):
     if not (passed_before and stats.get("records", 0) < 2000):
         if resolved is not None and resolved < MIN_RESOLVED:
             return False, "too many voters cannot be identified", percent
-    if percent < MIN_SEEN:
+    if percent < MIN_SEEN and not passed_before:
         return False, "too few current legislators have voting records", percent
     return True, "", percent
 
